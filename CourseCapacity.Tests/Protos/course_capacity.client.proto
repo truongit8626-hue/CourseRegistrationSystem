@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package coursecapacity;
+
+option csharp_namespace = "CourseCapacity.Tests.Protos";
+
+service CourseCapacity {
+  rpc CheckAvailability (CheckAvailabilityRequest) returns (CheckAvailabilityResponse);
+  rpc ReserveSeat (ReserveSeatRequest) returns (ReserveSeatResponse);
+  rpc ReleaseSeat (ReleaseSeatRequest) returns (ReleaseSeatResponse);
+}
+
+message CheckAvailabilityRequest {
+  int32 course_section_id = 1;
+}
+
+message CheckAvailabilityResponse {
+  bool exists = 1;
+  int32 capacity = 2;
+  int32 registered_count = 3;
+  int32 available_seats = 4;
+}
+
+message ReserveSeatRequest {
+  string reservation_id = 1;
+  int32 course_section_id = 2;
+}
+
+message ReserveSeatResponse {
+  bool success = 1;
+  string message = 2;
+  int32 available_seats = 3;
+}
+
+message ReleaseSeatRequest {
+  string reservation_id = 1;
+  int32 course_section_id = 2;
+}
+
+message ReleaseSeatResponse {
+  bool success = 1;
+  string message = 2;
+  int32 available_seats = 3;
+}
