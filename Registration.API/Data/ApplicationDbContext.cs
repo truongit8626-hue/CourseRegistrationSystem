@@ -51,7 +51,7 @@ public class ApplicationDbContext : DbContext
             entity.ToTable("Registrations", table =>
                 table.HasCheckConstraint(
                     "CK_Registrations_Status",
-                    "[Status] IN (1, 2)"));
+                    "[Status] IN (0, 1, 2, 3)"));
 
             entity.HasKey(registration => registration.Id);
 
@@ -60,6 +60,10 @@ public class ApplicationDbContext : DbContext
 
             entity.Property(registration => registration.CourseSectionId)
                 .IsRequired();
+
+            entity.Property(registration => registration.ReservationId)
+                .HasColumnType("uniqueidentifier")
+                .IsRequired(false);
 
             entity.Property(registration => registration.RegisteredAt)
                 .HasColumnType("datetime2")
@@ -73,14 +77,19 @@ public class ApplicationDbContext : DbContext
                 .HasForeignKey(registration => registration.StudentId)
                 .OnDelete(DeleteBehavior.Restrict);
 
+            entity.HasIndex(registration => registration.ReservationId)
+                .IsUnique()
+                .HasFilter("[ReservationId] IS NOT NULL")
+                .HasDatabaseName("UX_Registrations_ReservationId");
+
             entity.HasIndex(registration => new
                 {
                     registration.StudentId,
                     registration.CourseSectionId
                 })
                 .IsUnique()
-                .HasFilter("[Status] = 1")
-                .HasDatabaseName("UX_Registrations_Active_Student_CourseSection");
+                .HasFilter("[Status] IN (0, 1, 3)")
+                .HasDatabaseName("UX_Registrations_NonTerminal_Student_CourseSection");
         });
     }
 }

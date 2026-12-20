@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Registration.API.Data;
+using Registration.API.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -14,6 +15,28 @@ if (string.IsNullOrWhiteSpace(connectionString))
 
 builder.Services.AddDbContext<ApplicationDbContext>(options =>
     options.UseSqlServer(connectionString));
+
+builder.Services.AddScoped<IRegistrationWorkflowService, RegistrationWorkflowService>();
+
+var courseCapacityServiceUrl = builder.Configuration["Grpc:CourseCapacityServiceUrl"];
+if (string.IsNullOrWhiteSpace(courseCapacityServiceUrl))
+{
+    throw new InvalidOperationException(
+        "Configuration value 'Grpc:CourseCapacityServiceUrl' is missing or empty.");
+}
+
+if (!Uri.TryCreate(courseCapacityServiceUrl, UriKind.Absolute, out var courseCapacityServiceUri)
+    || (courseCapacityServiceUri.Scheme != Uri.UriSchemeHttp
+        && courseCapacityServiceUri.Scheme != Uri.UriSchemeHttps))
+{
+    throw new InvalidOperationException(
+        "Configuration value 'Grpc:CourseCapacityServiceUrl' must be a valid absolute HTTP or HTTPS URI.");
+}
+
+builder.Services.AddGrpcClient<CourseCapacity.Service.Protos.CourseCapacity.CourseCapacityClient>(options =>
+{
+    options.Address = courseCapacityServiceUri;
+});
 
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();

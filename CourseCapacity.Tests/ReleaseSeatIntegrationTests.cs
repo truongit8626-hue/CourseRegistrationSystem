@@ -26,6 +26,7 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
             ReservationId = reservationId.ToString()
         });
         Assert.True(reserveResponse.Success);
+        Assert.Equal(ReserveSeatResultCode.Success, reserveResponse.ResultCode);
 
         var releaseResponse = await client.ReleaseSeatAsync(new ReleaseSeatRequest
         {
@@ -57,6 +58,7 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
             ReservationId = reservationId.ToString()
         });
         Assert.True(reserveResponse.Success);
+        Assert.Equal(ReserveSeatResultCode.Success, reserveResponse.ResultCode);
 
         var firstReleaseResponse = await client.ReleaseSeatAsync(new ReleaseSeatRequest
         {
@@ -126,6 +128,7 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
             ReservationId = reservationId.ToString()
         });
         Assert.True(reserveResponse.Success);
+        Assert.Equal(ReserveSeatResultCode.Success, reserveResponse.ResultCode);
 
         var response = await client.ReleaseSeatAsync(new ReleaseSeatRequest
         {
@@ -161,6 +164,7 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
             ReservationId = existingReservationId.ToString()
         });
         Assert.True(reserveResponse.Success);
+        Assert.Equal(ReserveSeatResultCode.Success, reserveResponse.ResultCode);
 
         var stateBeforeInvalidRelease = await ReadStateAsync(courseSectionId, existingReservationId);
         Assert.Equal(2, stateBeforeInvalidRelease.RegisteredCount);
@@ -203,6 +207,7 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
             ReservationId = reservationId.ToString()
         });
         Assert.True(reserveResponse.Success);
+        Assert.Equal(ReserveSeatResultCode.Success, reserveResponse.ResultCode);
 
         var startGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseRequests = Enumerable.Range(0, requestCount)

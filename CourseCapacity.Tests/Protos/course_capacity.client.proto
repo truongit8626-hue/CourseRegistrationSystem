@@ -26,10 +26,21 @@ message ReserveSeatRequest {
   int32 course_section_id = 2;
 }
 
+enum ReserveSeatResultCode {
+  RESERVE_SEAT_RESULT_CODE_UNSPECIFIED = 0;
+  RESERVE_SEAT_RESULT_CODE_SUCCESS = 1;
+  RESERVE_SEAT_RESULT_CODE_COURSE_SECTION_NOT_FOUND = 2;
+  RESERVE_SEAT_RESULT_CODE_COURSE_SECTION_FULL = 3;
+  RESERVE_SEAT_RESULT_CODE_INVALID_RESERVATION = 4;
+  RESERVE_SEAT_RESULT_CODE_RESERVATION_ALREADY_RELEASED = 5;
+  RESERVE_SEAT_RESULT_CODE_INTERNAL_ERROR = 6;
+}
+
 message ReserveSeatResponse {
   bool success = 1;
   string message = 2;
   int32 available_seats = 3;
+  ReserveSeatResultCode result_code = 4;
 }
 
 message ReleaseSeatRequest {

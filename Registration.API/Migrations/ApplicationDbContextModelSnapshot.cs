@@ -36,6 +36,9 @@ namespace Registration.API.Migrations
                     b.Property<DateTime>("RegisteredAt")
                         .HasColumnType("datetime2");
 
+                    b.Property<Guid?>("ReservationId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<int>("Status")
                         .HasColumnType("int");
 
@@ -44,14 +47,19 @@ namespace Registration.API.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("ReservationId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_Registrations_ReservationId")
+                        .HasFilter("[ReservationId] IS NOT NULL");
+
                     b.HasIndex("StudentId", "CourseSectionId")
                         .IsUnique()
-                        .HasDatabaseName("UX_Registrations_Active_Student_CourseSection")
-                        .HasFilter("[Status] = 1");
+                        .HasDatabaseName("UX_Registrations_NonTerminal_Student_CourseSection")
+                        .HasFilter("[Status] IN (0, 1, 3)");
 
                     b.ToTable("Registrations", null, t =>
                         {
-                            t.HasCheckConstraint("CK_Registrations_Status", "[Status] IN (1, 2)");
+                            t.HasCheckConstraint("CK_Registrations_Status", "[Status] IN (0, 1, 2, 3)");
                         });
                 });
 

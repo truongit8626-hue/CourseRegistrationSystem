@@ -72,9 +72,12 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
 
         if (!Guid.TryParse(request.ReservationId, out var reservationId) || reservationId == Guid.Empty)
         {
-            throw new RpcException(new Status(
-                StatusCode.InvalidArgument,
-                "Reservation ID must be a non-empty GUID."));
+            return new ReserveSeatResponse
+            {
+                Success = false,
+                Message = "Reservation ID must be a non-empty GUID.",
+                ResultCode = ReserveSeatResultCode.InvalidReservation
+            };
         }
 
         var cancellationToken = context.CancellationToken;
@@ -89,9 +92,12 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
         }
         catch (Exception)
         {
-            throw new RpcException(new Status(
-                StatusCode.Internal,
-                "Unable to reserve a seat."));
+            return new ReserveSeatResponse
+            {
+                Success = false,
+                Message = "Unable to reserve a seat.",
+                ResultCode = ReserveSeatResultCode.InternalError
+            };
         }
 
         await using var transactionScope = transaction;
@@ -142,13 +148,15 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
                     ? new ReserveSeatResponse
                     {
                         Success = false,
-                        Message = "Course section was not found."
+                        Message = "Course section was not found.",
+                        ResultCode = ReserveSeatResultCode.CourseSectionNotFound
                     }
                     : new ReserveSeatResponse
                     {
                         Success = false,
                         Message = "No seats are available.",
-                        AvailableSeats = sectionAvailability.Value.AvailableSeats
+                        AvailableSeats = sectionAvailability.Value.AvailableSeats,
+                        ResultCode = ReserveSeatResultCode.CourseSectionFull
                     };
             }
 
@@ -172,7 +180,8 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
             {
                 Success = true,
                 Message = "Seat reserved successfully.",
-                AvailableSeats = availabilityAfterReservation?.AvailableSeats ?? 0
+                AvailableSeats = availabilityAfterReservation?.AvailableSeats ?? 0,
+                ResultCode = ReserveSeatResultCode.Success
             };
         }
         catch (DbUpdateException exception) when (IsUniqueConstraintViolation(exception))
@@ -188,9 +197,12 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
                 var existingReservation = await FindReservationAsync(reservationId, cancellationToken);
                 if (existingReservation is null)
                 {
-                    throw new RpcException(new Status(
-                        StatusCode.Internal,
-                        "Unable to reserve a seat."));
+                    return new ReserveSeatResponse
+                    {
+                        Success = false,
+                        Message = "Unable to reserve a seat.",
+                        ResultCode = ReserveSeatResultCode.InternalError
+                    };
                 }
 
                 return await BuildExistingReservationResponseAsync(
@@ -204,9 +216,12 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
             }
             catch (Exception)
             {
-                throw new RpcException(new Status(
-                    StatusCode.Internal,
-                    "Unable to reserve a seat."));
+                return new ReserveSeatResponse
+                {
+                    Success = false,
+                    Message = "Unable to reserve a seat.",
+                    ResultCode = ReserveSeatResultCode.InternalError
+                };
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -224,9 +239,12 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
                 // Preserve the generic gRPC error below without exposing database details.
             }
 
-            throw new RpcException(new Status(
-                StatusCode.Internal,
-                "Unable to reserve a seat."));
+            return new ReserveSeatResponse
+            {
+                Success = false,
+                Message = "Unable to reserve a seat.",
+                ResultCode = ReserveSeatResultCode.InternalError
+            };
         }
     }
 
@@ -428,7 +446,8 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
             {
                 Success = false,
                 Message = "Reservation ID is already associated with a different course section.",
-                AvailableSeats = requestedSectionAvailability?.AvailableSeats ?? 0
+                AvailableSeats = requestedSectionAvailability?.AvailableSeats ?? 0,
+                ResultCode = ReserveSeatResultCode.InvalidReservation
             };
         }
 
@@ -443,7 +462,8 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
             {
                 Success = false,
                 Message = "Reservation ID cannot be reused after it has been released.",
-                AvailableSeats = availableSeats
+                AvailableSeats = availableSeats,
+                ResultCode = ReserveSeatResultCode.ReservationAlreadyReleased
             };
         }
 
@@ -451,7 +471,8 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
         {
             Success = true,
             Message = "Seat is already reserved.",
-            AvailableSeats = availableSeats
+            AvailableSeats = availableSeats,
+            ResultCode = ReserveSeatResultCode.Success
         };
     }
 

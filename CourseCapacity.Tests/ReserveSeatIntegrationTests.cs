@@ -26,6 +26,7 @@ public sealed class ReserveSeatIntegrationTests(SqlServerFixture fixture)
         });
 
         Assert.True(response.Success);
+        Assert.Equal(ReserveSeatResultCode.Success, response.ResultCode);
         Assert.Equal(2, response.AvailableSeats);
 
         using var scope = fixture.CreateScope();
@@ -56,6 +57,7 @@ public sealed class ReserveSeatIntegrationTests(SqlServerFixture fixture)
         });
 
         Assert.False(response.Success);
+        Assert.Equal(ReserveSeatResultCode.CourseSectionFull, response.ResultCode);
         Assert.Equal(0, response.AvailableSeats);
 
         using var scope = fixture.CreateScope();
@@ -66,6 +68,36 @@ public sealed class ReserveSeatIntegrationTests(SqlServerFixture fixture)
 
         Assert.Equal(2, section.RegisteredCount);
         Assert.Equal(0, reservationCount);
+    }
+
+    [Fact]
+    public async Task ReserveSeat_WhenSectionDoesNotExist_ShouldReturnNotFoundResultCode()
+    {
+        using var channel = CreateChannel();
+        var client = new global::CourseCapacity.Tests.Protos.CourseCapacity.CourseCapacityClient(channel);
+        var response = await client.ReserveSeatAsync(new ReserveSeatRequest
+        {
+            CourseSectionId = int.MaxValue,
+            ReservationId = Guid.NewGuid().ToString()
+        });
+
+        Assert.False(response.Success);
+        Assert.Equal(ReserveSeatResultCode.CourseSectionNotFound, response.ResultCode);
+    }
+
+    [Fact]
+    public async Task ReserveSeat_WithInvalidReservationId_ShouldReturnInvalidReservationResultCode()
+    {
+        using var channel = CreateChannel();
+        var client = new global::CourseCapacity.Tests.Protos.CourseCapacity.CourseCapacityClient(channel);
+        var response = await client.ReserveSeatAsync(new ReserveSeatRequest
+        {
+            CourseSectionId = 1,
+            ReservationId = Guid.Empty.ToString()
+        });
+
+        Assert.False(response.Success);
+        Assert.Equal(ReserveSeatResultCode.InvalidReservation, response.ResultCode);
     }
 
     [Fact]
@@ -85,7 +117,9 @@ public sealed class ReserveSeatIntegrationTests(SqlServerFixture fixture)
         var secondResponse = await client.ReserveSeatAsync(request);
 
         Assert.True(firstResponse.Success);
+        Assert.Equal(ReserveSeatResultCode.Success, firstResponse.ResultCode);
         Assert.True(secondResponse.Success);
+        Assert.Equal(ReserveSeatResultCode.Success, secondResponse.ResultCode);
 
         using var scope = fixture.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -121,7 +155,9 @@ public sealed class ReserveSeatIntegrationTests(SqlServerFixture fixture)
         });
 
         Assert.True(firstResponse.Success);
+        Assert.Equal(ReserveSeatResultCode.Success, firstResponse.ResultCode);
         Assert.False(secondResponse.Success);
+        Assert.Equal(ReserveSeatResultCode.InvalidReservation, secondResponse.ResultCode);
 
         using var scope = fixture.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -153,6 +189,7 @@ public sealed class ReserveSeatIntegrationTests(SqlServerFixture fixture)
         });
 
         Assert.True(reserveResponse.Success);
+        Assert.Equal(ReserveSeatResultCode.Success, reserveResponse.ResultCode);
 
         var releaseResponse = await client.ReleaseSeatAsync(new ReleaseSeatRequest
         {
@@ -169,6 +206,7 @@ public sealed class ReserveSeatIntegrationTests(SqlServerFixture fixture)
         });
 
         Assert.False(reserveAgainResponse.Success);
+        Assert.Equal(ReserveSeatResultCode.ReservationAlreadyReleased, reserveAgainResponse.ResultCode);
 
         using var scope = fixture.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -210,6 +248,12 @@ public sealed class ReserveSeatIntegrationTests(SqlServerFixture fixture)
         var responses = await Task.WhenAll(requests);
 
         Assert.Equal(1, responses.Count(response => response.Success));
+        Assert.All(
+            responses.Where(response => response.Success),
+            response => Assert.Equal(ReserveSeatResultCode.Success, response.ResultCode));
+        Assert.All(
+            responses.Where(response => !response.Success),
+            response => Assert.Equal(ReserveSeatResultCode.CourseSectionFull, response.ResultCode));
 
         using var scope = fixture.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
