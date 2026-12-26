@@ -35,6 +35,7 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
         });
 
         Assert.True(releaseResponse.Success);
+        Assert.Equal(ReleaseSeatResultCode.Success, releaseResponse.ResultCode);
 
         var state = await ReadStateAsync(courseSectionId, reservationId);
         Assert.Equal(2, state.RegisteredCount);
@@ -67,6 +68,7 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
         });
 
         Assert.True(firstReleaseResponse.Success);
+        Assert.Equal(ReleaseSeatResultCode.Success, firstReleaseResponse.ResultCode);
 
         var stateAfterFirstRelease = await ReadStateAsync(courseSectionId, reservationId);
         Assert.Equal(1, stateAfterFirstRelease.RegisteredCount);
@@ -83,6 +85,7 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
         });
 
         Assert.True(secondReleaseResponse.Success);
+        Assert.Equal(ReleaseSeatResultCode.ReservationAlreadyReleased, secondReleaseResponse.ResultCode);
 
         var stateAfterSecondRelease = await ReadStateAsync(courseSectionId, reservationId);
         Assert.Equal(1, stateAfterSecondRelease.RegisteredCount);
@@ -93,7 +96,7 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
     }
 
     [Fact]
-    public async Task ReleaseSeat_WithNonexistentReservationId_ShouldFail()
+    public async Task ReleaseSeat_BeforeReserveSeat_ShouldCreateReleasedTombstoneWithoutChangingCount()
     {
         var courseSectionId = await SeedCourseSectionAsync(capacity: 5, registeredCount: 2);
         var reservationId = Guid.NewGuid();
@@ -106,11 +109,118 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
             ReservationId = reservationId.ToString()
         });
 
-        Assert.False(response.Success);
+        Assert.True(response.Success);
+        Assert.Equal(ReleaseSeatResultCode.ReservationAlreadyReleased, response.ResultCode);
 
         var state = await ReadStateAsync(courseSectionId, reservationId);
         Assert.Equal(2, state.RegisteredCount);
-        Assert.Null(state.Reservation);
+        var tombstone = Assert.IsType<CapacityReservation>(state.Reservation);
+        Assert.Equal(2, tombstone.Status);
+        Assert.NotNull(tombstone.ReleasedAt);
+    }
+
+    [Fact]
+    public async Task ReserveSeat_AfterReleaseTombstone_ShouldNotReserveOrIncrementCount()
+    {
+        var courseSectionId = await SeedCourseSectionAsync(capacity: 5, registeredCount: 2);
+        var reservationId = Guid.NewGuid();
+
+        using var channel = CreateChannel();
+        var client = new global::CourseCapacity.Tests.Protos.CourseCapacity.CourseCapacityClient(channel);
+        var releaseResponse = await client.ReleaseSeatAsync(new ReleaseSeatRequest
+        {
+            CourseSectionId = courseSectionId,
+            ReservationId = reservationId.ToString()
+        });
+
+        Assert.Equal(ReleaseSeatResultCode.ReservationAlreadyReleased, releaseResponse.ResultCode);
+
+        var reserveResponse = await client.ReserveSeatAsync(new ReserveSeatRequest
+        {
+            CourseSectionId = courseSectionId,
+            ReservationId = reservationId.ToString()
+        });
+
+        Assert.False(reserveResponse.Success);
+        Assert.Equal(ReserveSeatResultCode.ReservationAlreadyReleased, reserveResponse.ResultCode);
+        var state = await ReadStateAsync(courseSectionId, reservationId);
+        Assert.Equal(2, state.RegisteredCount);
+        Assert.Equal(2, Assert.IsType<CapacityReservation>(state.Reservation).Status);
+    }
+
+    [Fact]
+    public async Task ReleaseSeat_RepeatedForTombstone_ShouldRemainIdempotent()
+    {
+        var courseSectionId = await SeedCourseSectionAsync(capacity: 5, registeredCount: 2);
+        var reservationId = Guid.NewGuid();
+
+        using var channel = CreateChannel();
+        var client = new global::CourseCapacity.Tests.Protos.CourseCapacity.CourseCapacityClient(channel);
+        var request = new ReleaseSeatRequest
+        {
+            CourseSectionId = courseSectionId,
+            ReservationId = reservationId.ToString()
+        };
+
+        var first = await client.ReleaseSeatAsync(request);
+        var second = await client.ReleaseSeatAsync(request);
+
+        Assert.Equal(ReleaseSeatResultCode.ReservationAlreadyReleased, first.ResultCode);
+        Assert.Equal(ReleaseSeatResultCode.ReservationAlreadyReleased, second.ResultCode);
+        var state = await ReadStateAsync(courseSectionId, reservationId);
+        Assert.Equal(2, state.RegisteredCount);
+        Assert.Equal(2, Assert.IsType<CapacityReservation>(state.Reservation).Status);
+    }
+
+    [Fact]
+    public async Task ReserveSeat_AndReleaseSeatConcurrentlyForSameReservation_ShouldNeverLeaveActiveReservation()
+    {
+        const int initialRegisteredCount = 2;
+        var courseSectionId = await SeedCourseSectionAsync(capacity: 5, registeredCount: initialRegisteredCount);
+        var reservationId = Guid.NewGuid();
+
+        using var channel = CreateChannel();
+        var client = new global::CourseCapacity.Tests.Protos.CourseCapacity.CourseCapacityClient(channel);
+        var startGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reserveTask = Task.Run(async () =>
+        {
+            await startGate.Task;
+            return await client.ReserveSeatAsync(new ReserveSeatRequest
+            {
+                CourseSectionId = courseSectionId,
+                ReservationId = reservationId.ToString()
+            });
+        });
+        var releaseTask = Task.Run(async () =>
+        {
+            await startGate.Task;
+            return await client.ReleaseSeatAsync(new ReleaseSeatRequest
+            {
+                CourseSectionId = courseSectionId,
+                ReservationId = reservationId.ToString()
+            });
+        });
+
+        startGate.SetResult();
+        var reserveResponse = await reserveTask;
+        var releaseResponse = await releaseTask;
+
+        Assert.Contains(reserveResponse.ResultCode, new[]
+        {
+            ReserveSeatResultCode.Success,
+            ReserveSeatResultCode.ReservationAlreadyReleased
+        });
+        Assert.Contains(releaseResponse.ResultCode, new[]
+        {
+            ReleaseSeatResultCode.Success,
+            ReleaseSeatResultCode.ReservationAlreadyReleased
+        });
+
+        var state = await ReadStateAsync(courseSectionId, reservationId);
+        Assert.Equal(initialRegisteredCount, state.RegisteredCount);
+        var reservation = Assert.IsType<CapacityReservation>(state.Reservation);
+        Assert.Equal(2, reservation.Status);
+        Assert.NotNull(reservation.ReleasedAt);
     }
 
     [Fact]
@@ -137,6 +247,7 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
         });
 
         Assert.False(response.Success);
+        Assert.Equal(ReleaseSeatResultCode.CourseSectionMismatch, response.ResultCode);
 
         var sectionAState = await ReadStateAsync(sectionAId, reservationId);
         var sectionBState = await ReadStateAsync(sectionBId, reservationId);
@@ -151,7 +262,7 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
     }
 
     [Fact]
-    public async Task ReleaseSeat_WithInvalidReservationId_ShouldReturnInvalidArgument()
+    public async Task ReleaseSeat_WithInvalidReservationOrCourseSection_ShouldReturnInvalidReservation()
     {
         var courseSectionId = await SeedCourseSectionAsync(capacity: 5, registeredCount: 1);
         var existingReservationId = Guid.NewGuid();
@@ -173,14 +284,23 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
         Assert.Equal(1, reservationBeforeInvalidRelease.Status);
         Assert.Null(reservationBeforeInvalidRelease.ReleasedAt);
 
-        var exception = await Assert.ThrowsAsync<RpcException>(async () =>
-            await client.ReleaseSeatAsync(new ReleaseSeatRequest
-            {
-                CourseSectionId = courseSectionId,
-                ReservationId = Guid.Empty.ToString()
-            }));
+        var invalidReservationResponse = await client.ReleaseSeatAsync(new ReleaseSeatRequest
+        {
+            CourseSectionId = courseSectionId,
+            ReservationId = Guid.Empty.ToString()
+        });
 
-        Assert.Equal(StatusCode.InvalidArgument, exception.StatusCode);
+        Assert.False(invalidReservationResponse.Success);
+        Assert.Equal(ReleaseSeatResultCode.InvalidReservation, invalidReservationResponse.ResultCode);
+
+        var invalidCourseSectionResponse = await client.ReleaseSeatAsync(new ReleaseSeatRequest
+        {
+            CourseSectionId = 0,
+            ReservationId = existingReservationId.ToString()
+        });
+
+        Assert.False(invalidCourseSectionResponse.Success);
+        Assert.Equal(ReleaseSeatResultCode.InvalidReservation, invalidCourseSectionResponse.ResultCode);
 
         var stateAfterInvalidRelease = await ReadStateAsync(courseSectionId, existingReservationId);
         Assert.Equal(stateBeforeInvalidRelease.RegisteredCount, stateAfterInvalidRelease.RegisteredCount);
@@ -190,6 +310,61 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
             reservationAfterInvalidRelease.CourseSectionId);
         Assert.Equal(reservationBeforeInvalidRelease.Status, reservationAfterInvalidRelease.Status);
         Assert.Equal(reservationBeforeInvalidRelease.ReleasedAt, reservationAfterInvalidRelease.ReleasedAt);
+    }
+
+    [Fact]
+    public async Task ReleaseSeat_WhenDatabaseRejectsRelease_ShouldReturnInternalError()
+    {
+        var courseSectionId = await SeedCourseSectionAsync(capacity: 5, registeredCount: 1);
+        var reservationId = Guid.NewGuid();
+
+        using var channel = CreateChannel();
+        var client = new global::CourseCapacity.Tests.Protos.CourseCapacity.CourseCapacityClient(channel);
+        var reserveResponse = await client.ReserveSeatAsync(new ReserveSeatRequest
+        {
+            CourseSectionId = courseSectionId,
+            ReservationId = reservationId.ToString()
+        });
+        Assert.Equal(ReserveSeatResultCode.Success, reserveResponse.ResultCode);
+
+        using (var scope = fixture.CreateScope())
+        {
+            var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            await dbContext.Database.ExecuteSqlRawAsync("""
+                CREATE TRIGGER [dbo].[TR_ReleaseSeatIntegrationTests_RejectRelease]
+                ON [dbo].[CapacityReservations]
+                AFTER UPDATE
+                AS
+                BEGIN
+                    SET NOCOUNT ON;
+                    IF EXISTS (SELECT 1 FROM inserted WHERE [Status] = 2)
+                        THROW 51000, 'Reject release for result code test.', 1;
+                END;
+                """);
+        }
+
+        try
+        {
+            var response = await client.ReleaseSeatAsync(new ReleaseSeatRequest
+            {
+                CourseSectionId = courseSectionId,
+                ReservationId = reservationId.ToString()
+            });
+
+            Assert.False(response.Success);
+            Assert.Equal(ReleaseSeatResultCode.InternalError, response.ResultCode);
+
+            var state = await ReadStateAsync(courseSectionId, reservationId);
+            Assert.Equal(2, state.RegisteredCount);
+            Assert.Equal(1, Assert.IsType<CapacityReservation>(state.Reservation).Status);
+        }
+        finally
+        {
+            using var scope = fixture.CreateScope();
+            var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            await dbContext.Database.ExecuteSqlRawAsync(
+                "DROP TRIGGER IF EXISTS [dbo].[TR_ReleaseSeatIntegrationTests_RejectRelease]");
+        }
     }
 
     [Fact]
@@ -226,6 +401,14 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
         var releaseResponses = await Task.WhenAll(releaseRequests);
 
         Assert.All(releaseResponses, response => Assert.True(response.Success));
+        Assert.Contains(releaseResponses, response => response.ResultCode == ReleaseSeatResultCode.Success);
+        Assert.Contains(releaseResponses, response =>
+            response.ResultCode == ReleaseSeatResultCode.ReservationAlreadyReleased);
+        Assert.All(releaseResponses, response => Assert.Contains(response.ResultCode, new[]
+        {
+            ReleaseSeatResultCode.Success,
+            ReleaseSeatResultCode.ReservationAlreadyReleased
+        }));
 
         var stateAfterConcurrentReleases = await ReadStateAsync(courseSectionId, reservationId);
         Assert.Equal(2, stateAfterConcurrentReleases.RegisteredCount);
@@ -242,6 +425,7 @@ public sealed class ReleaseSeatIntegrationTests(SqlServerFixture fixture)
         });
 
         Assert.True(repeatedReleaseResponse.Success);
+        Assert.Equal(ReleaseSeatResultCode.ReservationAlreadyReleased, repeatedReleaseResponse.ResultCode);
 
         var stateAfterRepeatedRelease = await ReadStateAsync(courseSectionId, reservationId);
         Assert.Equal(2, stateAfterRepeatedRelease.RegisteredCount);

@@ -117,6 +117,80 @@ public class RegistrationsControllerTests
     }
 
     [Fact]
+    public async Task CancelAsync_WhenServiceSucceeds_Returns200AndPassesCancellationToken()
+    {
+        var response = new RegistrationResponse
+        {
+            Id = 56,
+            StudentId = 12,
+            CourseSectionId = 34,
+            Status = 2,
+            RegisteredAt = DateTime.UtcNow
+        };
+        var service = new StubRegistrationWorkflowService((_, _) => Task.FromResult(response))
+        {
+            CancelHandler = (_, _) => Task.FromResult(response)
+        };
+        var controller = CreateController(service);
+        using var cancellationSource = new CancellationTokenSource();
+
+        var result = await controller.CancelAsync(response.Id, cancellationSource.Token);
+
+        var ok = Assert.IsType<OkObjectResult>(result.Result);
+        Assert.Same(response, ok.Value);
+        Assert.Equal(response.Id, service.ReceivedRegistrationId);
+        Assert.Equal(cancellationSource.Token, service.ReceivedCancelCancellationToken);
+    }
+
+    [Fact]
+    public async Task CancelAsync_WhenRegistrationDoesNotExist_Returns404WithoutExceptionDetails()
+    {
+        var result = await CancelWithException(new RegistrationNotFoundException(56));
+
+        AssertProblem(result, StatusCodes.Status404NotFound);
+    }
+
+    [Fact]
+    public async Task CancelAsync_WhenCapacityServiceIsUnavailable_Returns503WithoutExceptionDetails()
+    {
+        var result = await CancelWithException(
+            new CapacityServiceUnavailableException("private capacity details"));
+
+        AssertProblem(result, StatusCodes.Status503ServiceUnavailable);
+    }
+
+    [Fact]
+    public async Task CancelAsync_WhenReservationCannotBeSafelyReleased_Returns409WithoutExceptionDetails()
+    {
+        var result = await CancelWithException(new CapacityReservationNotFoundException(Guid.NewGuid()));
+
+        AssertProblem(result, StatusCodes.Status409Conflict);
+    }
+
+    [Fact]
+    public async Task CancelAsync_WhenRegistrationIsAlreadyCancelled_Returns200()
+    {
+        var response = new RegistrationResponse
+        {
+            Id = 56,
+            StudentId = 12,
+            CourseSectionId = 34,
+            Status = 2,
+            RegisteredAt = DateTime.UtcNow
+        };
+        var service = new StubRegistrationWorkflowService((_, _) => Task.FromResult(response))
+        {
+            CancelHandler = (_, _) => Task.FromResult(response)
+        };
+
+        var result = await CreateController(service).CancelAsync(response.Id, CancellationToken.None);
+
+        var ok = Assert.IsType<OkObjectResult>(result.Result);
+        Assert.Same(response, ok.Value);
+        Assert.Equal(1, service.CancelCallCount);
+    }
+
+    [Fact]
     public void CreateRegistrationRequest_RejectsNonPositiveIds()
     {
         var request = new CreateRegistrationRequest { StudentId = 0, CourseSectionId = -1 };
@@ -144,6 +218,16 @@ public class RegistrationsControllerTests
             CancellationToken.None);
     }
 
+    private static async Task<ActionResult<RegistrationResponse>> CancelWithException(Exception exception)
+    {
+        var service = new StubRegistrationWorkflowService((_, _) =>
+            Task.FromResult(new RegistrationResponse()))
+        {
+            CancelHandler = (_, _) => Task.FromException<RegistrationResponse>(exception)
+        };
+        return await CreateController(service).CancelAsync(56, CancellationToken.None);
+    }
+
     private static void AssertProblem(ActionResult<RegistrationResponse> result, int expectedStatusCode)
     {
         var objectResult = Assert.IsType<ObjectResult>(result.Result);
@@ -157,9 +241,17 @@ public class RegistrationsControllerTests
         Func<CreateRegistrationRequest, CancellationToken, Task<RegistrationResponse>> handler)
         : IRegistrationWorkflowService
     {
+        public Func<int, CancellationToken, Task<RegistrationResponse>>? CancelHandler { get; init; }
+
         public CreateRegistrationRequest? ReceivedRequest { get; private set; }
 
         public CancellationToken ReceivedCancellationToken { get; private set; }
+
+        public int? ReceivedRegistrationId { get; private set; }
+
+        public CancellationToken ReceivedCancelCancellationToken { get; private set; }
+
+        public int CancelCallCount { get; private set; }
 
         public Task<RegistrationResponse> CreateAsync(
             CreateRegistrationRequest request,
@@ -168,6 +260,18 @@ public class RegistrationsControllerTests
             ReceivedRequest = request;
             ReceivedCancellationToken = cancellationToken;
             return handler(request, cancellationToken);
+        }
+
+        public Task<RegistrationResponse> CancelAsync(
+            int registrationId,
+            CancellationToken cancellationToken = default)
+        {
+            ReceivedRegistrationId = registrationId;
+            ReceivedCancelCancellationToken = cancellationToken;
+            CancelCallCount++;
+            return CancelHandler is null
+                ? throw new NotSupportedException("CancelAsync is not configured for this test.")
+                : CancelHandler(registrationId, cancellationToken);
         }
     }
 }

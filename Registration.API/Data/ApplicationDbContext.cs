@@ -70,6 +70,7 @@ public class ApplicationDbContext : DbContext
                 .IsRequired();
 
             entity.Property(registration => registration.Status)
+                .IsConcurrencyToken()
                 .IsRequired();
 
             entity.HasOne(registration => registration.Student)

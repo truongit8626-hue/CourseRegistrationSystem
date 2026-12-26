@@ -5,10 +5,13 @@ using Grpc.Core;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Logging;
 
 namespace CourseCapacity.Service.Services;
 
-public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
+public class CourseCapacityGrpcService(
+    ApplicationDbContext dbContext,
+    ILogger<CourseCapacityGrpcService> logger)
     : global::CourseCapacity.Service.Protos.CourseCapacity.CourseCapacityBase
 {
     public override async Task<CheckAvailabilityResponse> CheckAvailability(
@@ -188,7 +191,19 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
         {
             try
             {
-                await transaction.RollbackAsync(cancellationToken);
+                if (!await TryRollbackAsync(
+                    transaction,
+                    exception,
+                    "Duplicate-key handling in ReserveSeat"))
+                {
+                    return new ReserveSeatResponse
+                    {
+                        Success = false,
+                        Message = "Unable to reserve a seat.",
+                        ResultCode = ReserveSeatResultCode.InternalError
+                    };
+                }
+
                 if (reservation is not null)
                 {
                     dbContext.Entry(reservation).State = EntityState.Detached;
@@ -224,19 +239,36 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
                 };
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException exception) when (cancellationToken.IsCancellationRequested)
         {
+            if (!await TryRollbackAsync(
+                transaction,
+                exception,
+                "Cancellation while reserving a seat"))
+            {
+                return new ReserveSeatResponse
+                {
+                    Success = false,
+                    Message = "Unable to reserve a seat.",
+                    ResultCode = ReserveSeatResultCode.InternalError
+                };
+            }
+
             throw;
         }
-        catch (Exception)
+        catch (Exception exception)
         {
-            try
+            if (!await TryRollbackAsync(
+                transaction,
+                exception,
+                "ReserveSeat operation failure"))
             {
-                await transaction.RollbackAsync(cancellationToken);
-            }
-            catch (Exception)
-            {
-                // Preserve the generic gRPC error below without exposing database details.
+                return new ReserveSeatResponse
+                {
+                    Success = false,
+                    Message = "Unable to reserve a seat.",
+                    ResultCode = ReserveSeatResultCode.InternalError
+                };
             }
 
             return new ReserveSeatResponse
@@ -254,123 +286,279 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
     {
         if (request.CourseSectionId <= 0)
         {
-            throw new RpcException(new Status(
-                StatusCode.InvalidArgument,
-                "Course section ID must be greater than zero."));
+            return new ReleaseSeatResponse
+            {
+                Success = false,
+                Message = "Course section ID must be greater than zero.",
+                ResultCode = ReleaseSeatResultCode.InvalidReservation
+            };
         }
 
         if (!Guid.TryParse(request.ReservationId, out var reservationId) || reservationId == Guid.Empty)
         {
-            throw new RpcException(new Status(
-                StatusCode.InvalidArgument,
-                "Reservation ID must be a non-empty GUID."));
+            return new ReleaseSeatResponse
+            {
+                Success = false,
+                Message = "Reservation ID must be a non-empty GUID.",
+                ResultCode = ReleaseSeatResultCode.InvalidReservation
+            };
         }
 
         var cancellationToken = context.CancellationToken;
-        try
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
-
+            IDbContextTransaction transaction;
             try
             {
-                var reservation = await FindReservationAsync(reservationId, cancellationToken);
-                if (reservation is null
-                    || reservation.CourseSectionId != request.CourseSectionId
-                    || reservation.Status != 1)
-                {
-                    var response = await BuildReleaseResponseAsync(
-                        reservation,
-                        request.CourseSectionId,
-                        cancellationToken);
-                    await transaction.CommitAsync(cancellationToken);
-                    return response;
-                }
-
-                var releasedAt = DateTime.UtcNow;
-                var releasedReservations = await dbContext.CapacityReservations
-                    .Where(item => item.ReservationId == reservationId
-                        && item.CourseSectionId == request.CourseSectionId
-                        && item.Status == 1)
-                    .ExecuteUpdateAsync(
-                        setters => setters
-                            .SetProperty(item => item.Status, 2)
-                            .SetProperty(item => item.ReleasedAt, releasedAt),
-                        cancellationToken);
-
-                if (releasedReservations == 0)
-                {
-                    await transaction.RollbackAsync(cancellationToken);
-                    var currentReservation = await FindReservationAsync(reservationId, cancellationToken);
-                    return await BuildReleaseResponseAsync(
-                        currentReservation,
-                        request.CourseSectionId,
-                        cancellationToken);
-                }
-
-                var updatedSections = await dbContext.CourseSections
-                    .Where(section => section.Id == request.CourseSectionId
-                        && section.RegisteredCount > 0)
-                    .ExecuteUpdateAsync(
-                        setters => setters.SetProperty(
-                            section => section.RegisteredCount,
-                            section => section.RegisteredCount - 1),
-                        cancellationToken);
-
-                if (updatedSections == 0)
-                {
-                    await transaction.RollbackAsync(cancellationToken);
-                    var currentReservation = await FindReservationAsync(reservationId, cancellationToken);
-                    return await BuildReleaseResponseAsync(
-                        currentReservation,
-                        request.CourseSectionId,
-                        cancellationToken);
-                }
-
-                var availability = await FindAvailabilityAsync(
-                    request.CourseSectionId,
-                    cancellationToken);
-                await transaction.CommitAsync(cancellationToken);
-
-                return new ReleaseSeatResponse
-                {
-                    Success = true,
-                    Message = "Seat released successfully.",
-                    AvailableSeats = availability?.AvailableSeats ?? 0
-                };
+                transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
             catch (Exception)
             {
+                return new ReleaseSeatResponse
+                {
+                    Success = false,
+                    Message = "Unable to release the seat.",
+                    ResultCode = ReleaseSeatResultCode.InternalError
+                };
+            }
+
+            await using (transaction)
+            {
+                CapacityReservation? tombstone = null;
                 try
                 {
-                    await transaction.RollbackAsync(cancellationToken);
+                    var reservation = await FindReservationAsync(reservationId, cancellationToken);
+                    if (reservation is null)
+                    {
+                        var courseSectionExists = await dbContext.CourseSections
+                            .AnyAsync(section => section.Id == request.CourseSectionId, cancellationToken);
+                        if (!courseSectionExists)
+                        {
+                            var missingResponse = await BuildReleaseResponseAsync(
+                                null,
+                                request.CourseSectionId,
+                                cancellationToken);
+                            await transaction.CommitAsync(cancellationToken);
+                            return missingResponse;
+                        }
+
+                        var releasedAt = DateTime.UtcNow;
+                        tombstone = new CapacityReservation
+                        {
+                            ReservationId = reservationId,
+                            CourseSectionId = request.CourseSectionId,
+                            Status = 2,
+                            CreatedAt = releasedAt,
+                            ReleasedAt = releasedAt
+                        };
+                        dbContext.CapacityReservations.Add(tombstone);
+                        await dbContext.SaveChangesAsync(cancellationToken);
+                        await transaction.CommitAsync(cancellationToken);
+
+                        return await BuildReleaseResponseAsync(
+                            tombstone,
+                            request.CourseSectionId,
+                            cancellationToken);
+                    }
+
+                    if (reservation.CourseSectionId != request.CourseSectionId
+                        || reservation.Status != 1)
+                    {
+                        var response = await BuildReleaseResponseAsync(
+                            reservation,
+                            request.CourseSectionId,
+                            cancellationToken);
+                        await transaction.CommitAsync(cancellationToken);
+                        return response;
+                    }
+
+                    var releasedReservations = await dbContext.CapacityReservations
+                        .Where(item => item.ReservationId == reservationId
+                            && item.CourseSectionId == request.CourseSectionId
+                            && item.Status == 1)
+                        .ExecuteUpdateAsync(
+                            setters => setters
+                                .SetProperty(item => item.Status, 2)
+                                .SetProperty(item => item.ReleasedAt, DateTime.UtcNow),
+                            cancellationToken);
+
+                    if (releasedReservations == 0)
+                    {
+                        if (!await TryRollbackAsync(
+                            transaction,
+                            null,
+                            "ReleaseSeat found no active reservation to update"))
+                        {
+                            return new ReleaseSeatResponse
+                            {
+                                Success = false,
+                                Message = "Unable to release the seat.",
+                                ResultCode = ReleaseSeatResultCode.InternalError
+                            };
+                        }
+
+                        var currentReservation = await FindReservationAsync(reservationId, cancellationToken);
+                        return await BuildReleaseResponseAsync(
+                            currentReservation,
+                            request.CourseSectionId,
+                            cancellationToken);
+                    }
+
+                    var updatedSections = await dbContext.CourseSections
+                        .Where(section => section.Id == request.CourseSectionId
+                            && section.RegisteredCount > 0)
+                        .ExecuteUpdateAsync(
+                            setters => setters.SetProperty(
+                                section => section.RegisteredCount,
+                                section => section.RegisteredCount - 1),
+                            cancellationToken);
+
+                    if (updatedSections == 0)
+                    {
+                        if (!await TryRollbackAsync(
+                            transaction,
+                            null,
+                            "ReleaseSeat could not decrement the course section count"))
+                        {
+                            return new ReleaseSeatResponse
+                            {
+                                Success = false,
+                                Message = "Unable to release the seat.",
+                                ResultCode = ReleaseSeatResultCode.InternalError
+                            };
+                        }
+
+                        var currentReservation = await FindReservationAsync(reservationId, cancellationToken);
+                        return await BuildReleaseResponseAsync(
+                            currentReservation,
+                            request.CourseSectionId,
+                            cancellationToken);
+                    }
+
+                    var availability = await FindAvailabilityAsync(
+                        request.CourseSectionId,
+                        cancellationToken);
+                    await transaction.CommitAsync(cancellationToken);
+
+                    return new ReleaseSeatResponse
+                    {
+                        Success = true,
+                        Message = "Seat released successfully.",
+                        AvailableSeats = availability?.AvailableSeats ?? 0,
+                        ResultCode = ReleaseSeatResultCode.Success
+                    };
                 }
-                catch (OperationCanceledException)
+                catch (DbUpdateException exception) when (IsUniqueConstraintViolation(exception))
                 {
+                    if (!await TryRollbackAsync(
+                        transaction,
+                        exception,
+                        "Duplicate-key handling while creating a ReleaseSeat tombstone"))
+                    {
+                        return new ReleaseSeatResponse
+                        {
+                            Success = false,
+                            Message = "Unable to release the seat.",
+                            ResultCode = ReleaseSeatResultCode.InternalError
+                        };
+                    }
+
+                    if (tombstone is not null)
+                    {
+                        dbContext.Entry(tombstone).State = EntityState.Detached;
+                    }
+
+                    if (attempt == 0)
+                    {
+                        continue;
+                    }
+
+                    return new ReleaseSeatResponse
+                    {
+                        Success = false,
+                        Message = "Unable to release the seat.",
+                        ResultCode = ReleaseSeatResultCode.InternalError
+                    };
+                }
+                catch (OperationCanceledException exception)
+                {
+                    if (!await TryRollbackAsync(
+                        transaction,
+                        exception,
+                        "Cancellation while releasing a seat"))
+                    {
+                        return new ReleaseSeatResponse
+                        {
+                            Success = false,
+                            Message = "Unable to release the seat.",
+                            ResultCode = ReleaseSeatResultCode.InternalError
+                        };
+                    }
+
                     throw;
                 }
-                catch (Exception)
+                catch (Exception exception)
                 {
-                    // Preserve the generic gRPC error below without exposing database details.
-                }
+                    if (!await TryRollbackAsync(
+                        transaction,
+                        exception,
+                        "ReleaseSeat operation failure"))
+                    {
+                        return new ReleaseSeatResponse
+                        {
+                            Success = false,
+                            Message = "Unable to release the seat.",
+                            ResultCode = ReleaseSeatResultCode.InternalError
+                        };
+                    }
 
-                throw new RpcException(new Status(
-                    StatusCode.Internal,
-                    "Unable to release the seat."));
+                    return new ReleaseSeatResponse
+                    {
+                        Success = false,
+                        Message = "Unable to release the seat.",
+                        ResultCode = ReleaseSeatResultCode.InternalError
+                    };
+                }
             }
         }
-        catch (OperationCanceledException)
+
+        return new ReleaseSeatResponse
         {
-            throw;
+            Success = false,
+            Message = "Unable to release the seat.",
+            ResultCode = ReleaseSeatResultCode.InternalError
+        };
+    }
+
+    private async Task<bool> TryRollbackAsync(
+        IDbContextTransaction transaction,
+        Exception? originalException,
+        string operation)
+    {
+        try
+        {
+            await transaction.RollbackAsync(CancellationToken.None);
+            return true;
         }
-        catch (Exception)
+        catch (Exception rollbackException)
         {
-            throw new RpcException(new Status(
-                StatusCode.Internal,
-                "Unable to release the seat."));
+            if (originalException is not null)
+            {
+                logger.LogError(
+                    originalException,
+                    "{Operation} failed before rollback could be confirmed.",
+                    operation);
+            }
+
+            logger.LogError(
+                rollbackException,
+                "Rollback failed during {Operation}; the DbContext will not be used further in this operation.",
+                operation);
+            return false;
         }
     }
 
@@ -390,7 +578,8 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
             {
                 Success = false,
                 Message = "Reservation was not found.",
-                AvailableSeats = availableSeats
+                AvailableSeats = availableSeats,
+                ResultCode = ReleaseSeatResultCode.ReservationNotFound
             };
         }
 
@@ -400,7 +589,8 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
             {
                 Success = false,
                 Message = "Reservation belongs to a different course section.",
-                AvailableSeats = availableSeats
+                AvailableSeats = availableSeats,
+                ResultCode = ReleaseSeatResultCode.CourseSectionMismatch
             };
         }
 
@@ -410,7 +600,8 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
             {
                 Success = true,
                 Message = "Reservation was already released.",
-                AvailableSeats = availableSeats
+                AvailableSeats = availableSeats,
+                ResultCode = ReleaseSeatResultCode.ReservationAlreadyReleased
             };
         }
 
@@ -418,7 +609,8 @@ public class CourseCapacityGrpcService(ApplicationDbContext dbContext)
         {
             Success = false,
             Message = "Reservation could not be released.",
-            AvailableSeats = availableSeats
+            AvailableSeats = availableSeats,
+            ResultCode = ReleaseSeatResultCode.InternalError
         };
     }
 

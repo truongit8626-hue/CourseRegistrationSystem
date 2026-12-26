@@ -48,8 +48,19 @@ message ReleaseSeatRequest {
   int32 course_section_id = 2;
 }
 
+enum ReleaseSeatResultCode {
+  UNSPECIFIED = 0;
+  SUCCESS = 1;
+  RESERVATION_NOT_FOUND = 2;
+  COURSE_SECTION_MISMATCH = 3;
+  RESERVATION_ALREADY_RELEASED = 4;
+  INVALID_RESERVATION = 5;
+  INTERNAL_ERROR = 6;
+}
+
 message ReleaseSeatResponse {
   bool success = 1;
   string message = 2;
   int32 available_seats = 3;
+  ReleaseSeatResultCode result_code = 4;
 }

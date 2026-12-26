@@ -65,4 +65,53 @@ public sealed class RegistrationsController(
                 title: "The registration could not be created.");
         }
     }
+
+    [HttpDelete("{id:int}")]
+    [ProducesResponseType(typeof(RegistrationResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status500InternalServerError)]
+    public async Task<ActionResult<RegistrationResponse>> CancelAsync(
+        [FromRoute] int id,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var response = await registrationWorkflowService.CancelAsync(id, cancellationToken);
+            return Ok(response);
+        }
+        catch (RegistrationNotFoundException)
+        {
+            return Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "The registration was not found.");
+        }
+        catch (Exception exception) when (exception is InvalidRegistrationStateException
+            or CapacityReservationNotFoundException
+            or InvalidCapacityReservationException
+            or ReservationAlreadyReleasedException)
+        {
+            return Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "The registration cannot be cancelled in its current capacity state.");
+        }
+        catch (CapacityServiceUnavailableException)
+        {
+            return Problem(
+                statusCode: StatusCodes.Status503ServiceUnavailable,
+                title: "The course capacity service is temporarily unavailable.");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Failed to cancel registration {RegistrationId}.", id);
+            return Problem(
+                statusCode: StatusCodes.Status500InternalServerError,
+                title: "The registration could not be cancelled.");
+        }
+    }
 }

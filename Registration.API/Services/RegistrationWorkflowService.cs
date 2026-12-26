@@ -128,13 +128,14 @@ public class RegistrationWorkflowService : IRegistrationWorkflowService
             }
         }
 
+        var reservationIdForReserve = registration.ReservationId!.Value;
         ReserveSeatResponse reserveResponse;
         try
         {
             reserveResponse = await _courseCapacityClient.ReserveSeatAsync(
                 new ReserveSeatRequest
                 {
-                    ReservationId = registration.ReservationId!.Value.ToString(),
+                    ReservationId = reservationIdForReserve.ToString(),
                     CourseSectionId = registration.CourseSectionId
                 },
                 deadline: DateTime.UtcNow.AddSeconds(5),
@@ -148,8 +149,25 @@ public class RegistrationWorkflowService : IRegistrationWorkflowService
         switch (reserveResponse.ResultCode)
         {
             case ReserveSeatResultCode.Success:
-                registration.Status = RegistrationEntity.Active;
-                await _dbContext.SaveChangesAsync(cancellationToken);
+                var activated = await TryMarkPendingRegistrationActiveAsync(
+                    registration,
+                    cancellationToken);
+                if (!activated)
+                {
+                    if (_dbContext.Entry(registration).State != EntityState.Detached
+                        && registration.Status == RegistrationEntity.Active)
+                    {
+                        return ToResponse(registration);
+                    }
+
+                    await CompensateLostCreateRaceAsync(
+                        registration,
+                        reservationIdForReserve,
+                        cancellationToken);
+                    throw new DuplicateRegistrationException(
+                        request.StudentId,
+                        request.CourseSectionId);
+                }
                 break;
 
             case ReserveSeatResultCode.CourseSectionNotFound:
@@ -177,6 +195,122 @@ public class RegistrationWorkflowService : IRegistrationWorkflowService
         return ToResponse(registration);
     }
 
+    public async Task<RegistrationResponse> CancelAsync(
+        int registrationId,
+        CancellationToken cancellationToken = default)
+    {
+        var registration = await _dbContext.Registrations
+            .SingleOrDefaultAsync(item => item.Id == registrationId, cancellationToken);
+
+        if (registration is null)
+        {
+            throw new RegistrationNotFoundException(registrationId);
+        }
+
+        if (registration.Status == RegistrationEntity.Cancelled)
+        {
+            return ToResponse(registration);
+        }
+        if (registration.Status is not (RegistrationEntity.Active
+            or RegistrationEntity.Pending
+            or RegistrationEntity.Cancelling))
+        {
+            throw new InvalidRegistrationStateException(registration.Id, registration.Status);
+        }
+
+        if (registration.ReservationId is null || registration.ReservationId == Guid.Empty)
+        {
+            throw new InvalidCapacityReservationException(registration.CourseSectionId);
+        }
+
+        while (registration.Status is RegistrationEntity.Active or RegistrationEntity.Pending)
+        {
+            registration.Status = RegistrationEntity.Cancelling;
+            try
+            {
+                await _dbContext.SaveChangesAsync(cancellationToken);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                await _dbContext.Entry(registration).ReloadAsync(cancellationToken);
+                if (registration.Status == RegistrationEntity.Cancelled)
+                {
+                    return ToResponse(registration);
+                }
+            }
+        }
+
+        if (registration.Status == RegistrationEntity.Cancelled)
+        {
+            return ToResponse(registration);
+        }
+        if (registration.Status != RegistrationEntity.Cancelling)
+        {
+            throw new InvalidRegistrationStateException(registration.Id, registration.Status);
+        }
+
+        ReleaseSeatResponse releaseResponse;
+        try
+        {
+            releaseResponse = await _courseCapacityClient.ReleaseSeatAsync(
+                new ReleaseSeatRequest
+                {
+                    ReservationId = registration.ReservationId.Value.ToString(),
+                    CourseSectionId = registration.CourseSectionId
+                },
+                deadline: DateTime.UtcNow.AddSeconds(5),
+                cancellationToken: cancellationToken);
+        }
+        catch (RpcException exception) when (IsUncertainCapacityFailure(exception))
+        {
+            throw CreateCapacityServiceUnavailableException(exception, cancellationToken);
+        }
+
+        switch (releaseResponse.ResultCode)
+        {
+            case ReleaseSeatResultCode.Success:
+            case ReleaseSeatResultCode.ReservationAlreadyReleased:
+                registration.Status = RegistrationEntity.Cancelled;
+                try
+                {
+                    await _dbContext.SaveChangesAsync(cancellationToken);
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    var entry = _dbContext.Entry(registration);
+                    await entry.ReloadAsync(cancellationToken);
+                    if (entry.State != EntityState.Detached
+                        && registration.Status == RegistrationEntity.Cancelled)
+                    {
+                        return ToResponse(registration);
+                    }
+
+                    throw;
+                }
+                catch
+                {
+                    // Keep the tracked entity retryable if persistence failed. Capacity release is idempotent.
+                    registration.Status = RegistrationEntity.Cancelling;
+                    throw;
+                }
+
+                return ToResponse(registration);
+
+            case ReleaseSeatResultCode.ReservationNotFound:
+                throw new CapacityReservationNotFoundException(registration.ReservationId.Value);
+
+            case ReleaseSeatResultCode.CourseSectionMismatch:
+            case ReleaseSeatResultCode.InvalidReservation:
+                throw new InvalidCapacityReservationException(registration.CourseSectionId);
+
+            case ReleaseSeatResultCode.Unspecified:
+            case ReleaseSeatResultCode.InternalError:
+            default:
+                throw new CapacityServiceUnavailableException(
+                    "The course capacity service could not confirm the release result.");
+        }
+    }
+
     private static RegistrationResponse ToResponse(RegistrationEntity registration) =>
         new()
         {
@@ -186,6 +320,72 @@ public class RegistrationWorkflowService : IRegistrationWorkflowService
             Status = registration.Status,
             RegisteredAt = registration.RegisteredAt
         };
+
+    private async Task<bool> TryMarkPendingRegistrationActiveAsync(
+        RegistrationEntity registration,
+        CancellationToken cancellationToken)
+    {
+        registration.Status = RegistrationEntity.Active;
+        try
+        {
+            await _dbContext.SaveChangesAsync(cancellationToken);
+            return true;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            await _dbContext.Entry(registration).ReloadAsync(cancellationToken);
+            return false;
+        }
+    }
+
+    private async Task CompensateLostCreateRaceAsync(
+        RegistrationEntity registration,
+        Guid reservationId,
+        CancellationToken cancellationToken)
+    {
+        if (reservationId == Guid.Empty)
+        {
+            _logger.LogError(
+                "Cannot compensate registration {RegistrationId} after losing the create/cancel race because its reservation ID is invalid.",
+                registration.Id);
+            return;
+        }
+
+        try
+        {
+            var releaseResponse = await _courseCapacityClient.ReleaseSeatAsync(
+                new ReleaseSeatRequest
+                {
+                    ReservationId = reservationId.ToString(),
+                    CourseSectionId = registration.CourseSectionId
+                },
+                deadline: DateTime.UtcNow.AddSeconds(5),
+                cancellationToken: cancellationToken);
+
+            if (releaseResponse.ResultCode is not (ReleaseSeatResultCode.Success
+                or ReleaseSeatResultCode.ReservationAlreadyReleased))
+            {
+                _logger.LogError(
+                    "Compensating release for registration {RegistrationId} returned {ReleaseResultCode}; registration status remains {RegistrationStatus}.",
+                    registration.Id,
+                    releaseResponse.ResultCode,
+                    registration.Status);
+            }
+        }
+        catch (Exception exception)
+        {
+            _logger.LogError(
+                exception,
+                "Compensating release failed for registration {RegistrationId}; registration status remains {RegistrationStatus}.",
+                registration.Id,
+                registration.Status);
+
+            if (exception is OperationCanceledException && cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+        }
+    }
 
     private async Task MarkCancelledAsync(
         RegistrationEntity registration,
