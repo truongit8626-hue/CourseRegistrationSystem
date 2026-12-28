@@ -17,6 +17,16 @@ builder.Services.AddDbContext<ApplicationDbContext>(options =>
     options.UseSqlServer(connectionString));
 
 builder.Services.AddScoped<IRegistrationWorkflowService, RegistrationWorkflowService>();
+builder.Services.AddOptions<RegistrationRecoveryOptions>()
+    .Bind(builder.Configuration.GetSection(RegistrationRecoveryOptions.SectionName))
+    .Validate(options => options.ScanInterval > TimeSpan.Zero,
+        "RegistrationRecovery:ScanInterval must be greater than zero.")
+    .Validate(options => options.MinimumAge >= TimeSpan.Zero,
+        "RegistrationRecovery:MinimumAge must not be negative.")
+    .Validate(options => options.BatchSize > 0,
+        "RegistrationRecovery:BatchSize must be greater than zero.")
+    .ValidateOnStart();
+builder.Services.AddHostedService<RegistrationRecoveryWorker>();
 
 var courseCapacityServiceUrl = builder.Configuration["Grpc:CourseCapacityServiceUrl"];
 if (string.IsNullOrWhiteSpace(courseCapacityServiceUrl))
