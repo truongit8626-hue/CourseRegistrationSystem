@@ -8,6 +8,10 @@ public interface IRegistrationWorkflowService
         CreateRegistrationRequest request,
         CancellationToken cancellationToken = default);
 
+    Task RecoverPendingAsync(
+        int registrationId,
+        CancellationToken cancellationToken = default);
+
     Task<RegistrationResponse> CancelAsync(
         int registrationId,
         CancellationToken cancellationToken = default);

@@ -273,5 +273,10 @@ public class RegistrationsControllerTests
                 ? throw new NotSupportedException("CancelAsync is not configured for this test.")
                 : CancelHandler(registrationId, cancellationToken);
         }
+
+        public Task RecoverPendingAsync(
+            int registrationId,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("RecoverPendingAsync is not configured for this test.");
     }
 }

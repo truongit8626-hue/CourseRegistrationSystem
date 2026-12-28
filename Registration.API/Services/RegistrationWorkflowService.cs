@@ -128,6 +128,34 @@ public class RegistrationWorkflowService : IRegistrationWorkflowService
             }
         }
 
+        return await ReservePendingRegistrationAsync(registration, cancellationToken);
+    }
+
+    public async Task RecoverPendingAsync(
+        int registrationId,
+        CancellationToken cancellationToken = default)
+    {
+        var registration = await _dbContext.Registrations
+            .SingleOrDefaultAsync(item => item.Id == registrationId, cancellationToken);
+
+        if (registration is null || registration.Status != RegistrationEntity.Pending)
+        {
+            return;
+        }
+
+        if (registration.ReservationId is null || registration.ReservationId == Guid.Empty)
+        {
+            throw new CapacityServiceUnavailableException(
+                "The pending registration is missing a valid reservation ID.");
+        }
+
+        await ReservePendingRegistrationAsync(registration, cancellationToken);
+    }
+
+    private async Task<RegistrationResponse> ReservePendingRegistrationAsync(
+        RegistrationEntity registration,
+        CancellationToken cancellationToken)
+    {
         var reservationIdForReserve = registration.ReservationId!.Value;
         ReserveSeatResponse reserveResponse;
         try
@@ -165,26 +193,26 @@ public class RegistrationWorkflowService : IRegistrationWorkflowService
                         reservationIdForReserve,
                         cancellationToken);
                     throw new DuplicateRegistrationException(
-                        request.StudentId,
-                        request.CourseSectionId);
+                        registration.StudentId,
+                        registration.CourseSectionId);
                 }
                 break;
 
             case ReserveSeatResultCode.CourseSectionNotFound:
                 await MarkCancelledAsync(registration, cancellationToken);
-                throw new CourseSectionNotFoundException(request.CourseSectionId);
+                throw new CourseSectionNotFoundException(registration.CourseSectionId);
 
             case ReserveSeatResultCode.CourseSectionFull:
                 await MarkCancelledAsync(registration, cancellationToken);
-                throw new CourseSectionFullException(request.CourseSectionId);
+                throw new CourseSectionFullException(registration.CourseSectionId);
 
             case ReserveSeatResultCode.InvalidReservation:
                 await MarkCancelledAsync(registration, cancellationToken);
-                throw new InvalidCapacityReservationException(request.CourseSectionId);
+                throw new InvalidCapacityReservationException(registration.CourseSectionId);
 
             case ReserveSeatResultCode.ReservationAlreadyReleased:
                 await MarkCancelledAsync(registration, cancellationToken);
-                throw new ReservationAlreadyReleasedException(request.CourseSectionId);
+                throw new ReservationAlreadyReleasedException(registration.CourseSectionId);
 
             case ReserveSeatResultCode.InternalError:
             default:

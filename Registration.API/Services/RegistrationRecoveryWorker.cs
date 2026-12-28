@@ -100,11 +100,7 @@ public sealed class RegistrationRecoveryWorker : BackgroundService
             {
                 if (candidate.Status == RegistrationEntity.Pending)
                 {
-                    await workflow.CreateAsync(new Contracts.CreateRegistrationRequest
-                    {
-                        StudentId = candidate.StudentId,
-                        CourseSectionId = candidate.CourseSectionId
-                    }, cancellationToken);
+                    await workflow.RecoverPendingAsync(candidate.Id, cancellationToken);
                 }
                 else
                 {

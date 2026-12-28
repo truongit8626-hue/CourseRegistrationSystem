@@ -54,8 +54,8 @@ public sealed class RegistrationRecoveryWorkerTests
 
         await worker.RecoverBatchAsync();
 
-        Assert.Single(workflow.Created);
-        Assert.Equal(1, workflow.Created[0].CourseSectionId);
+        Assert.Empty(workflow.Created);
+        Assert.Equal(new[] { 1 }, workflow.Recovered);
         Assert.Equal(new[] { 2 }, workflow.Cancelled);
     }
 
@@ -91,7 +91,43 @@ public sealed class RegistrationRecoveryWorkerTests
 
         await worker.RecoverBatchAsync();
 
-        Assert.Equal(2, workflow.Created.Count);
+        Assert.Equal(2, workflow.Recovered.Count);
+    }
+
+    [Fact]
+    public async Task RecoverBatchAsync_WhenPendingRegistrationIsCancelledAfterSelection_DoesNotCreateOrReserveAnotherRegistration()
+    {
+        var capacity = new FakeCapacityClient();
+        await using var harness = await RecoveryHarness.CreateAsync(capacity);
+        var registration = await harness.AddRegistrationAsync(
+            RegistrationEntity.Pending,
+            seedCapacityReservation: true);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(harness.DatabaseOptions);
+        services.AddScoped(_ => new ApplicationDbContext(harness.DatabaseOptions));
+        services.AddSingleton<CapacityClient>(capacity);
+        services.AddScoped<RegistrationWorkflowService>();
+        services.AddScoped<IRegistrationWorkflowService>(provider =>
+            new CancelThenRecoverWorkflow(provider.GetRequiredService<IServiceScopeFactory>()));
+        await using var provider = services.BuildServiceProvider();
+        var worker = new RegistrationRecoveryWorker(
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            Options.Create(new RegistrationRecoveryOptions
+            {
+                MinimumAge = TimeSpan.FromMinutes(1),
+                BatchSize = 10
+            }),
+            NullLogger<RegistrationRecoveryWorker>.Instance);
+
+        await worker.RecoverBatchAsync();
+
+        Assert.Equal(RegistrationEntity.Cancelled, await harness.ReadStatusAsync(registration.Id));
+        Assert.Equal(1, await harness.ReadRegistrationCountAsync());
+        Assert.Equal(0, capacity.ReserveCallCount);
+        Assert.Equal(1, capacity.ReleaseCallCount);
+        Assert.Equal(1, capacity.CapacityMutationCount);
     }
 
     [Fact]
@@ -254,12 +290,19 @@ public sealed class RegistrationRecoveryWorkerTests
     private sealed class RecordingWorkflow : IRegistrationWorkflowService
     {
         public List<CreateRegistrationRequest> Created { get; } = [];
+        public List<int> Recovered { get; } = [];
         public List<int> Cancelled { get; } = [];
 
         public Task<RegistrationResponse> CreateAsync(CreateRegistrationRequest request, CancellationToken cancellationToken = default)
         {
             Created.Add(request);
             return Task.FromResult(new RegistrationResponse());
+        }
+
+        public Task RecoverPendingAsync(int registrationId, CancellationToken cancellationToken = default)
+        {
+            Recovered.Add(registrationId);
+            return Task.CompletedTask;
         }
 
         public Task<RegistrationResponse> CancelAsync(int registrationId, CancellationToken cancellationToken = default)
@@ -373,7 +416,44 @@ public sealed class RegistrationRecoveryWorkerTests
                 .SingleAsync();
         }
 
+        public async Task<int> ReadRegistrationCountAsync()
+        {
+            await using var db = new ApplicationDbContext(_dbOptions);
+            return await db.Registrations.CountAsync();
+        }
+
+        public DbContextOptions<ApplicationDbContext> DatabaseOptions => _dbOptions;
+
         public ValueTask DisposeAsync() => Provider.DisposeAsync();
+    }
+
+    private sealed class CancelThenRecoverWorkflow(IServiceScopeFactory scopeFactory)
+        : IRegistrationWorkflowService
+    {
+        public Task<RegistrationResponse> CreateAsync(
+            CreateRegistrationRequest request,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("Recovery must not create registrations.");
+
+        public async Task RecoverPendingAsync(int registrationId, CancellationToken cancellationToken = default)
+        {
+            await using (var cancellationScope = scopeFactory.CreateAsyncScope())
+            {
+                var workflow = cancellationScope.ServiceProvider
+                    .GetRequiredService<RegistrationWorkflowService>();
+                await workflow.CancelAsync(registrationId, cancellationToken);
+            }
+
+            await using var recoveryScope = scopeFactory.CreateAsyncScope();
+            var recoveryWorkflow = recoveryScope.ServiceProvider
+                .GetRequiredService<RegistrationWorkflowService>();
+            await recoveryWorkflow.RecoverPendingAsync(registrationId, cancellationToken);
+        }
+
+        public Task<RegistrationResponse> CancelAsync(
+            int registrationId,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("This test only routes pending recovery.");
     }
 
     private sealed class FakeCapacityClient(
